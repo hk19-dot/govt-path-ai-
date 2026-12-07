@@ -220,11 +220,30 @@ async function renderHome() {
     navigate(`#/exams${q ? `?q=${encodeURIComponent(q)}` : ''}`);
   };
 
-  document.querySelectorAll('.cat-card').forEach((btn) => {
-    btn.onclick = () => {
-      state.filters.category = btn.getAttribute('data-cat');
-      state.filters.q = '';
-      navigate('#/exams');
+  document.querySelectorAll('.add-exam-btn').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state.user) {
+        showToast('Please log in as a student to add exams', true);
+        navigate('#/login');
+        return;
+      }
+      const examId = Number(btn.getAttribute('data-add-id'));
+      const name = btn.getAttribute('data-add-name');
+      btn.disabled = true;
+      btn.textContent = 'Adding...';
+      try {
+        await apiFetch('/api/my-exams', { method: 'POST', body: JSON.stringify({ examId }) });
+        if (!state.myExams.some((m) => m.id === examId)) {
+          state.myExams.push({ id: examId, name });
+        }
+        btn.className = 'add-exam-btn px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+        btn.textContent = '✓ Added';
+        showToast(`${name} added to My Exams`);
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = '+ Add';
+        showToast(err.message, true);
+      }
     };
   });
 }

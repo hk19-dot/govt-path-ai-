@@ -340,14 +340,131 @@ const SAMPLE_QUESTIONS = [
 async function seed() {
   const db = await getDb();
 
-  // Seed categories
-  for (const cat of CATEGORIES) {
+  // Fast-path: if already seeded, exit in a single check (<50ms on Vercel cold starts)
+  const existingExams = await queryOne(db, `SELECT COUNT(*) as cnt FROM exams`);
+  const existingUsers = await queryOne(db, `SELECT COUNT(*) as cnt FROM users`);
+  if (existingExams && Number(existingExams.cnt) >= 141 && existingUsers && Number(existingUsers.cnt) >= 2) {
+    return;
+  }
+
+  // 1. Bulk insert 13 categories
+  if (CATEGORIES.length > 0) {
+    const catPlaceholders = CATEGORIES.map(() => '(?, ?, ?)').join(', ');
+    const catParams = CATEGORIES.flatMap((c) => [c.name, c.slug, c.display_order]);
     await runSql(
       db,
-      `INSERT OR IGNORE INTO categories (name, slug, display_order) VALUES (?, ?, ?)`,
-      [cat.name, cat.slug, cat.display_order]
+      `INSERT INTO categories (name, slug, display_order) VALUES ${catPlaceholders} ON CONFLICT DO NOTHING`,
+      catParams
     );
   }
+
+  // 2. Seed demo users (Main Admin #1 + Demo Student #2) & app_settings
+  const studentHash = bcrypt.hashSync('student123', 10);
+  const adminHash = bcrypt.hashSync('admin123', 10);
+  await runSql(
+    db,
+    `INSERT INTO users (id, name, email, password_hash, role) VALUES (1, ?, ?, ?, ?), (2, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+    ['Main Admin', 'admin@govtpath.ai', adminHash, 'admin', 'Rahul Sharma', 'aspirant@gmail.com', studentHash, 'student']
+  );
+  await runSql(
+    db,
+    `INSERT INTO app_settings (key, value) VALUES ('allow_registration', 'true'), ('announcement_banner', '') ON CONFLICT DO NOTHING`
+  );
+
+  // 3. Bulk insert 141 exams in a single query
+  if (!existingExams || Number(existingExams.cnt) === 0) {
+    const examPlaceholders = EXAMS_RAW.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)').join(', ');
+    const examParams = EXAMS_RAW.flatMap((e) => {
+      const slug = slugify(e.name);
+      const subjects = DEFAULT_SYLLABI[e.category] || DEFAULT_SYLLABI['Other Govt & Professional'];
+      const related = e.related || [];
+      return [
+        slug,
+        e.name,
+        e.category,
+        e.org,
+        e.level,
+        e.qual,
+        e.region,
+        e.desc,
+        JSON.stringify(subjects),
+        JSON.stringify(related)
+      ];
+    });
+    await runSql(
+      db,
+      `INSERT INTO exams (slug, name, category, organization, level, qualification, region, description, subjects_json, related_slugs_json, is_custom)
+       VALUES ${examPlaceholders} ON CONFLICT DO NOTHING`,
+      examParams
+    );
+  }
+
+  // 4. Bulk insert sample & per-subject questions
+  const qCountRow = await queryOne(db, `SELECT COUNT(*) as cnt FROM questions`);
+  if (!qCountRow || Number(qCountRow.cnt) === 0) {
+    const allExams = await queryAll(db, `SELECT id, slug, name, subjects_json FROM exams`);
+    const slugToId = {};
+    for (const ex of allExams) slugToId[ex.slug] = ex.id;
+
+    const qRows = [];
+    const covered = new Set();
+    for (const q of SAMPLE_QUESTIONS) {
+      const eid = slugToId[q.examSlug];
+      if (eid) {
+        qRows.push([eid, q.subject, q.topic, q.question_text, JSON.stringify(q.options), q.correct_index, q.explanation, q.difficulty]);
+        covered.add(`${eid}::${q.subject}`);
+      }
+    }
+    for (const ex of allExams) {
+      const subjects = JSON.parse(ex.subjects_json || '[]');
+      for (const subj of subjects) {
+        if (covered.has(`${ex.id}::${subj.name}`)) continue;
+        const firstTopic = (subj.topics && subj.topics[0]) || 'Core Concepts';
+        qRows.push([
+          ex.id,
+          subj.name,
+          firstTopic,
+          `[${ex.name}] Which study strategy is most effective for mastering ${subj.name} — ${firstTopic}?`,
+          JSON.stringify([
+            `Conceptual clarity & timed problem solving in ${firstTopic}`,
+            'Skipping core syllabus units',
+            'Memorizing without understanding',
+            'None of the above'
+          ]),
+          0,
+          `${firstTopic} under ${subj.name} is a high-weightage unit for ${ex.name}.`,
+          'Medium'
+        ]);
+      }
+    }
+
+    for (let i = 0; i < qRows.length; i += 100) {
+      const chunk = qRows.slice(i, i + 100);
+      const ph = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+      await runSql(
+        db,
+        `INSERT INTO questions (exam_id, subject, topic, question_text, options_json, correct_index, explanation, difficulty) VALUES ${ph}`,
+        chunk.flat()
+      );
+    }
+  }
+
+  // 5. Seed initial My Exam for demo student
+  const jeeExam = await queryOne(db, `SELECT id FROM exams WHERE slug = 'jee-main'`);
+  if (jeeExam) {
+    await runSql(
+      db,
+      `INSERT INTO user_exams (user_id, exam_id, bookmarked) VALUES (2, ?, 1) ON CONFLICT DO NOTHING`,
+      [jeeExam.id]
+    );
+  }
+
+  if (isPostgres) {
+    await db.query(`SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE((SELECT MAX(id) FROM users), 1))`);
+  }
+  persist();
+  console.log('Seed complete: 13 categories, 141 exams, questions, and Main Admin ID #1 ready.');
+}
 
   // Seed demo users: Default Main ID (#1) is Admin
   const studentHash = bcrypt.hashSync('student123', 10);
